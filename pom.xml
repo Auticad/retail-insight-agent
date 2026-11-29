@@ -6,9 +6,9 @@
 
   <groupId>io.github.auticad</groupId>
   <!-- artifactId diverso dal repository: in Eclipse i due progetti possono stare nello stesso workspace -->
-  <artifactId>retail-insight-agent-soluzione-b</artifactId>
+  <artifactId>retail-insight-agent</artifactId>
   <version>0.4.0-SNAPSHOT</version>
-  <name>Retail Insight Agent - soluzione guida B</name>
+  <name>Retail Insight Agent</name>
   <description>Soluzione di riferimento del progetto guida a fine guida B (tappe 8-11)</description>
 
   <properties>

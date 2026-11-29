@@ -1,6 +1,9 @@
 package io.github.auticad.retail;
 
+import io.github.auticad.retail.db.Db;
+import io.github.auticad.retail.db.JdbcSalesWriter;
 import io.github.auticad.retail.exception.DataImportException;
+import io.github.auticad.retail.exception.DatabaseException;
 import io.github.auticad.retail.exception.InsufficientStockException;
 import io.github.auticad.retail.io.ConsoleIO;
 import io.github.auticad.retail.io.CsvReportWriter;
@@ -13,19 +16,30 @@ import io.github.auticad.retail.pricing.BuyXPayY;
 import io.github.auticad.retail.pricing.PercentOffPromo;
 import io.github.auticad.retail.pricing.Promotion;
 import io.github.auticad.retail.pricing.PromotionCalculator;
+import io.github.auticad.retail.repository.JdbcAnalyticsRepository;
 import io.github.auticad.retail.repository.Repository;
 import io.github.auticad.retail.service.CategoryKpi;
 import io.github.auticad.retail.service.KpiCalculator;
+import io.github.auticad.retail.service.MonthOverMonth;
+import io.github.auticad.retail.service.MonthlyRevenue;
 import io.github.auticad.retail.service.PeriodComparison;
 import io.github.auticad.retail.service.ProductRank;
+import io.github.auticad.retail.service.RainImpact;
 import io.github.auticad.retail.service.RankingMetric;
 import io.github.auticad.retail.service.SalesAnalytics;
 import io.github.auticad.retail.service.StoreRevenue;
+import io.github.auticad.retail.service.WeatherSalesAnalysis;
 import io.github.auticad.retail.service.WeeklyReport;
 import io.github.auticad.retail.source.CsvSalesSource;
 import io.github.auticad.retail.source.DemoData;
 import io.github.auticad.retail.source.GeneratedSalesSource;
 import io.github.auticad.retail.source.ImportResult;
+import io.github.auticad.retail.source.JdbcSalesSource;
+import io.github.auticad.retail.weather.City;
+import io.github.auticad.retail.weather.DailyWeather;
+import io.github.auticad.retail.weather.StoreLocations;
+import io.github.auticad.retail.weather.WeatherClient;
+import io.github.auticad.retail.weather.WeatherException;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -33,9 +47,11 @@ import java.math.RoundingMode;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.YearMonth;
+import java.time.format.TextStyle;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Scanner;
@@ -49,25 +65,41 @@ import java.util.Scanner;
  */
 public class App {
 
-    static final String VERSIONE = "0.4.0-SNAPSHOT";
+    static final String VERSIONE = "0.4.1-SNAPSHOT";
     static final Path FILE_VENDITE = Path.of("data", "sales.csv");
     static final Path CARTELLA_REPORT = Path.of("output");
     private static final int MAX_ERRORI_MOSTRATI = 5;
 
     private final ConsoleIO io;
     private final LocalDate oggi;
+    private final Path fileVendite;
+    private final Db db;
+    private final WeatherClient meteo;
     private final Repository<Product, String> prodotti;
     private final Repository<Store, String> negozi;
-    private final List<Sale> vendite;
-    private final SalesAnalytics analytics;
+    private List<Sale> vendite;              // non final: la voce 13 cambia sorgente a programma acceso
+    private SalesAnalytics analytics;
 
     App(ConsoleIO io, LocalDate oggi, Path fileVendite) {
+        this(io, oggi, fileVendite, Db.fromEnv(), WeatherClient.openMeteo());
+    }
+
+    /** Costruttore completo: database e servizio meteo arrivano da fuori, così i test li sostituiscono. */
+    App(ConsoleIO io, LocalDate oggi, Path fileVendite, Db db, WeatherClient meteo) {
         this.io = io;
         this.oggi = oggi;
+        this.fileVendite = fileVendite;
+        this.db = db;
+        this.meteo = meteo;
         this.prodotti = DemoData.productRepository(oggi);
         this.negozi = DemoData.storeRepository();
-        this.vendite = caricaVendite(fileVendite);
-        this.analytics = new SalesAnalytics(vendite, prodotti, negozi);
+        impostaVendite(caricaVendite(fileVendite));
+    }
+
+    /** Rende attive le vendite indicate e ricostruisce l'analisi; segnala i record che non si riescono a collegare. */
+    private void impostaVendite(List<Sale> nuove) {
+        this.vendite = nuove;
+        this.analytics = new SalesAnalytics(nuove, prodotti, negozi);
         if (!analytics.anomalies().isEmpty()) {
             io.println("Attenzione: vendite con negozio o SKU sconosciuti, escluse dalle analisi: " + analytics.anomalies());
         }
@@ -105,18 +137,20 @@ public class App {
         while (scelta != 0) {
             stampaMenu();
             try {
-                scelta = io.readInt("Scelta: ", 0, 11);
+                scelta = io.readInt("Scelta: ", 0, 15);
                 esegui(scelta);
             } catch (NoSuchElementException e) {
                 io.println("Input terminato.");          // Ctrl+Z / Ctrl+D: non c'è più nulla da leggere
                 return;
-            } catch (IllegalArgumentException | IOException e) {
+            } catch (IllegalArgumentException | IOException | DataImportException | DatabaseException e) {
                 io.println("Errore: " + e.getMessage()); // l'operazione fallisce, il menu no
+            } catch (WeatherException e) {
+                io.println("Servizio meteo non disponibile: " + e.getMessage());
             }
         }
     }
 
-    private void esegui(int scelta) throws IOException {
+    private void esegui(int scelta) throws IOException, DataImportException, DatabaseException {
         switch (scelta) {
             case 1 -> stampaCatalogo();
             case 2 -> kpiProdotto();
@@ -129,6 +163,10 @@ public class App {
             case 9 -> simulaPromozioni();
             case 10 -> venditaAlBanco();
             case 11 -> esportaReport();
+            case 12 -> venditeEMeteo();
+            case 13 -> cambiaSorgente();
+            case 14 -> importaCsvNelDatabase();
+            case 15 -> analisiDalDatabase();
             case 0 -> io.println("Arrivederci.");
             default -> io.println("Scelta non prevista: " + scelta);  // non raggiungibile grazie a readInt
         }
@@ -147,6 +185,10 @@ public class App {
         io.println(" 9) Simulatore promozioni");
         io.println("10) Vendita al banco");
         io.println("11) Esporta report in CSV");
+        io.println("12) Vendite e meteo di un negozio");
+        io.println("13) Sorgente dati: CSV / database");
+        io.println("14) Importa il CSV nel database");
+        io.println("15) Analisi calcolate dal database");
         io.println(" 0) Esci");
     }
 
@@ -308,6 +350,132 @@ public class App {
                 analytics.marginByCategory(periodo.dal(), periodo.al()), CARTELLA_REPORT.resolve("categorie_" + suffisso));
         io.println("Report scritti: " + negoziCsv.toAbsolutePath());
         io.println("                " + categorieCsv.toAbsolutePath());
+    }
+
+    // ----- meteo e database (guida D) -----
+
+    /** Incasso medio dei giorni di pioggia contro quello dei giorni asciutti, per un negozio e un mese. */
+    private void venditeEMeteo() {
+        String id = io.readNonBlank("Negozio (es. S1, vedi voce 5): ").toUpperCase(Locale.ROOT);
+        Optional<Store> negozio = negozi.findById(id);
+        if (negozio.isEmpty()) {
+            io.println("Negozio sconosciuto: " + id);
+            return;
+        }
+        Optional<City> citta = StoreLocations.forStore(negozio.get());
+        if (citta.isEmpty()) {
+            io.println("Coordinate non note per " + negozio.get().getCity() + ": impossibile chiedere il meteo.");
+            return;
+        }
+        LocalDate predefinito = analytics.lastDate().orElse(oggi);
+        YearMonth mese = YearMonth.from(io.readDate("Un giorno del mese da analizzare", predefinito));
+        // l'archivio non ha il futuro: oltre ieri non c'è nulla da chiedere
+        LocalDate fine = mese.atEndOfMonth().isAfter(oggi.minusDays(1)) ? oggi.minusDays(1) : mese.atEndOfMonth();
+        if (fine.isBefore(mese.atDay(1))) {
+            io.println("Il mese di " + nomeMese(mese) + " non è ancora iniziato: non c'è meteo storico da confrontare.");
+            return;
+        }
+        Map<LocalDate, DailyWeather> meteoMese = meteo.daily(citta.get(), mese.atDay(1), fine);
+        RainImpact r = WeatherSalesAnalysis.rainImpact(vendite, id, mese, meteoMese);
+
+        io.println(negozio.get().getName() + " (" + negozio.get().getCity() + "), " + nomeMese(mese));
+        io.println(String.format(Locale.ITALY, "Giorni di pioggia (oltre %.1f mm): %2d   incasso medio %,10.2f €",
+                DailyWeather.RAIN_THRESHOLD_MM, r.rainyDays(), r.avgRainyRevenue()));
+        io.println(String.format(Locale.ITALY, "Giorni asciutti:                  %2d   incasso medio %,10.2f €",
+                r.dryDays(), r.avgDryRevenue()));
+        if (r.comparable()) {
+            io.println(String.format(Locale.ITALY, "Differenza nei giorni di pioggia: %+.2f %%", r.differencePct()));
+        } else {
+            io.println("Confronto non calcolabile: servono almeno un giorno di pioggia e uno asciutto.");
+        }
+        int senzaDato = mese.lengthOfMonth() - r.rainyDays() - r.dryDays();
+        if (senzaDato > 0) {
+            io.println(senzaDato + " giorni senza dato meteo (futuri o non ancora pubblicati): esclusi dal confronto.");
+        }
+        io.println("Si osserva una correlazione, non una causa: un mese è un campione piccolo.");
+        io.println(WeatherClient.ATTRIBUTION);
+    }
+
+    private static String nomeMese(YearMonth mese) {
+        return mese.getMonth().getDisplayName(TextStyle.FULL, Locale.ITALY) + " " + mese.getYear();
+    }
+
+    /** Sceglie da dove arrivano le vendite su cui lavorano tutte le altre voci. */
+    private void cambiaSorgente() throws DataImportException {
+        io.println("1) CSV      " + fileVendite);
+        io.println("2) Database " + db.describe());
+        if (io.readInt("Sorgente: ", 1, 2) == 1) {
+            impostaVendite(caricaVendite(fileVendite));
+            return;
+        }
+        JdbcSalesSource sorgente = new JdbcSalesSource(db);
+        List<Sale> dalDatabase = sorgente.load();
+        if (dalDatabase.isEmpty()) {
+            io.println("La tabella sales è vuota: importa prima il CSV (voce 14). Sorgente invariata.");
+            return;
+        }
+        io.println(String.format(Locale.ITALY, "%,d vendite caricate da %s.", dalDatabase.size(), sorgente.description()));
+        impostaVendite(dalDatabase);
+    }
+
+    /** Copia le vendite del CSV nella tabella sales, in una sola transazione: o tutte o nessuna. */
+    private void importaCsvNelDatabase() throws DataImportException, DatabaseException {
+        ImportResult csv = new CsvSalesSource(fileVendite).read();
+        if (csv.sales().isEmpty()) {
+            io.println("Nessuna vendita valida in " + fileVendite + ": niente da importare.");
+            return;
+        }
+        io.println(String.format(Locale.ITALY, "%,d vendite valide, %d righe scartate in %s.",
+                csv.sales().size(), csv.errors().size(), fileVendite));
+        boolean sostituisci = io.readYesNo("Sostituire le vendite già presenti nel database (se no, si aggiungono)");
+        int scritte = new JdbcSalesWriter(db).insertAll(csv.sales(), sostituisci);
+        io.println(String.format(Locale.ITALY, "%,d vendite scritte in %s.", scritte, db.describe()));
+    }
+
+    /** Le quattro query di db/queries, eseguite dal database invece che in memoria. Richiedono lo schema v2. */
+    private void analisiDalDatabase() throws DatabaseException {
+        io.println("1) Fatturato per negozio e mese");
+        io.println("2) Prodotti per margine");
+        io.println("3) Margine per categoria");
+        io.println("4) Variazione mensile e classifica negozi");
+        int scelta = io.readInt("Analisi: ", 1, 4);
+        JdbcAnalyticsRepository repo = new JdbcAnalyticsRepository(db);
+        switch (scelta) {
+            case 1 -> {
+                io.println(String.format("%-7s %-9s %-8s %14s", "Negozio", "Città", "Mese", "Fatturato"));
+                for (MonthlyRevenue m : repo.revenueByStoreAndMonth()) {
+                    io.println(String.format(Locale.ITALY, "%-7s %-9s %-8s %,14.2f",
+                            m.storeId(), m.city(), YearMonth.from(m.month()), m.revenue()));
+                }
+            }
+            case 2 -> {
+                Periodo periodo = leggiPeriodo();
+                int n = io.readInt("Quanti prodotti (1-12): ", 1, 12);
+                List<ProductRank> top = repo.topProductsByMargin(periodo.dal(), periodo.al(), n);
+                for (int i = 0; i < top.size(); i++) {
+                    ProductRank r = top.get(i);
+                    io.println(String.format(Locale.ITALY, "%2d. %-6s %-22s %,12.2f €", i + 1, r.sku(), r.name(), r.value()));
+                }
+            }
+            case 3 -> {
+                Periodo periodo = leggiPeriodo();
+                io.println(String.format("%-12s %14s %13s %8s %4s", "Categoria", "Fatturato", "Margine", "Marg.%", "SKU"));
+                for (CategoryKpi k : repo.marginByCategory(periodo.dal(), periodo.al())) {
+                    io.println(String.format(Locale.ITALY, "%-12s %,14.2f %,13.2f %8.2f %4d",
+                            k.category(), k.revenue(), k.margin(), k.marginPct(), k.skus()));
+                }
+            }
+            default -> {
+                io.println(String.format("%-7s %-8s %14s %9s %5s", "Negozio", "Mese", "Fatturato", "Var. %", "Pos."));
+                for (MonthOverMonth m : repo.monthOverMonth()) {
+                    String variazione = m.hasChange()
+                            ? String.format(Locale.ITALY, "%+9.2f", m.changePct())
+                            : String.format("%9s", "n.d.");               // primo mese: non c'è un mese precedente
+                    io.println(String.format(Locale.ITALY, "%-7s %-8s %,14.2f %s %5d",
+                            m.storeId(), YearMonth.from(m.month()), m.revenue(), variazione, m.rank()));
+                }
+            }
+        }
     }
 
     /** Intervallo di date con estremi inclusi. */

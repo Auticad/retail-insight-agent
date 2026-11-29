@@ -7,31 +7,94 @@
   <groupId>io.github.auticad</groupId>
   <!-- artifactId diverso dal repository: in Eclipse i due progetti possono stare nello stesso workspace -->
   <artifactId>retail-insight-agent</artifactId>
-  <version>0.4.0-SNAPSHOT</version>
+  <version>0.4.1-SNAPSHOT</version>
   <name>Retail Insight Agent</name>
-  <description>Soluzione di riferimento del progetto guida a fine guida B (tappe 8-11)</description>
+  <description>Analisi delle vendite di una catena di negozi con agente AI</description>
 
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <junit.version>6.1.2</junit.version>
+    <jackson.version>2.21.2</jackson.version>
+    <postgresql.version>42.7.10</postgresql.version>
+    <testcontainers.version>2.0.5</testcontainers.version>
   </properties>
 
   <dependencies>
+    <!-- tappa 17: JSON. jsr310 serve per LocalDate e LocalDateTime -->
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>${jackson.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>com.fasterxml.jackson.datatype</groupId>
+      <artifactId>jackson-datatype-jsr310</artifactId>
+      <version>${jackson.version}</version>
+    </dependency>
+
+    <!-- tappa 18: il codice usa solo java.sql; il driver serve a runtime -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <version>${postgresql.version}</version>
+      <scope>runtime</scope>
+    </dependency>
+
     <dependency>
       <groupId>org.junit.jupiter</groupId>
       <artifactId>junit-jupiter</artifactId>
       <version>${junit.version}</version>
       <scope>test</scope>
     </dependency>
+    <!-- tappa 25: test di integrazione con un PostgreSQL usa e getta in Docker -->
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers-postgresql</artifactId>
+      <version>${testcontainers.version}</version>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
+      <!-- le query SQL stanno in db/queries (leggibili e provabili con psql) e finiscono nel classpath a db/queries/ -->
+      <resource>
+        <directory>db/queries</directory>
+        <targetPath>db/queries</targetPath>
+      </resource>
+    </resources>
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.6.1</version>
+      </plugin>
+      <!-- esegue i test *IT.java in "mvn verify"; senza Docker acceso vengono saltati, non falliscono -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+      <!-- mvn -q compile exec:java avvia il menu senza costruire un JAR -->
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.6.4</version>
+        <configuration>
+          <mainClass>io.github.auticad.retail.App</mainClass>
+        </configuration>
       </plugin>
     </plugins>
   </build>

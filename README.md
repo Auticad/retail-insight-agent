@@ -7,8 +7,9 @@ Cresce settimana dopo settimana durante il corso «Sviluppatore Java e Agentic A
 dai KPI calcolati da console fino a un agente AI che risponde in linguaggio naturale interrogando il database
 e i documenti interni, con le fonti citate.
 
-**Stato:** versione 0.4.1. Il programma legge le vendite da CSV o da PostgreSQL, confronta incassi e meteo (Open-Meteo)
-e calcola le analisi anche direttamente nel database con query SQL. Il resto arriva tappa dopo tappa, seguendo la roadmap.
+**Stato:** versione 0.5.0-SNAPSHOT. Il programma legge le vendite da CSV o da PostgreSQL, confronta incassi e meteo
+(Open-Meteo), calcola le analisi anche con query SQL e usa un modello linguistico per commentare i KPI,
+classificare le recensioni e scrivere un report con i numeri verificati dal codice. Il resto arriva tappa dopo tappa.
 
 ## Roadmap
 
@@ -28,7 +29,7 @@ e calcola le analisi anche direttamente nel database con query SQL. Il resto arr
 - JDK 21 (es. Eclipse Temurin)
 - Maven 3.9+
 - Docker Desktop (backend WSL2 su Windows)
-- Ollama con `llama3.1:8b` e `nomic-embed-text` (dalla settimana 5)
+- Ollama con `llama3.1:8b` (o il più leggero `llama3.2`) e `nomic-embed-text` (dalla settimana 5)
 
 ## Avvio rapido
 
@@ -56,6 +57,23 @@ docker compose exec db psql -U retail -d retail -c "SELECT COUNT(*), SUM(quantit
 Il risultato atteso è `5019 | 866593.63`. Gli script in `db/init` vengono eseguiti solo alla prima creazione del volume:
 per ripartire da zero usa `docker compose down -v`.
 
+### Se il database rifiuta la connessione
+
+| Sintomo | Causa probabile | Rimedio |
+|---|---|---|
+| errore di password in una lingua diversa dall'inglese | sulla porta 5432 risponde un PostgreSQL installato nel sistema, non il container | fermare quel servizio e riavviare il container |
+| `password authentication failed` | `DB_PASSWORD` non coincide con quella usata alla creazione del volume | definire la variabile d'ambiente con il valore corretto |
+| `socket ... No such file or directory` subito dopo un riavvio | il server non è ancora pronto | attendere che il container sia `healthy` |
+| fatturati raddoppiati, percentuali invariate | voce 14 usata aggiungendo i dati | rilanciare la voce 14 e scegliere di sostituire |
+
+In PowerShell, per vedere chi ascolta sulla porta:
+
+```powershell
+Get-NetTCPConnection -LocalPort 5432 -State Listen | ForEach-Object { Get-Process -Id $_.OwningProcess }
+```
+
+`docker compose exec db psql` non chiede la password: il suo successo non dimostra che quella del programma sia giusta.
+
 ### Schema v2 e query
 
 Lo schema iniziale (v1) tiene la categoria come testo su `products`. La migrazione
@@ -70,6 +88,35 @@ Le query analitiche stanno in [`db/queries/`](db/queries), una per file, con sco
 `JdbcAnalyticsRepository` le legge da lì: si possono provare con `psql` e sono le stesse che esegue il programma.
 Il modello dei dati è descritto in [`docs/er-diagram.md`](docs/er-diagram.md).
 
+## Modello linguistico (voci 16-18)
+
+```bash
+ollama pull llama3.1:8b          # predefinito; su PC poco potenti: ollama pull llama3.2
+ollama pull nomic-embed-text     # servirà per la ricerca nei documenti
+mvn -q compile exec:java
+```
+
+Il programma parla con l'API OpenAI-compatible: le variabili d'ambiente `LLM_BASE_URL`, `LLM_API_KEY` e `LLM_MODEL`
+scelgono servizio e modello (valori predefiniti: Ollama in locale). Per un modello più leggero, in PowerShell:
+`$env:LLM_MODEL="llama3.2:latest"`, oppure `gemma3:1b` per una semplice prova di funzionamento. Come per il database, il file `.env` non viene letto
+dal programma. Se l'indirizzo non è locale il menu avvisa che i testi escono dal computer.
+
+| Voce | Cosa fa | Richiede |
+|---|---|---|
+| 16 | commenta i KPI di un mese (JSON validato) e segnala numeri senza riscontro | database con V2, modello |
+| 17 | classifica le recensioni di `data/reviews.csv` e salva `output/recensioni_classificate.csv` | modello |
+| 18 | scrive `output/report-aaaa-mm.md`, con una richiesta di correzione se compaiono numeri estranei | database con V2, modello |
+
+I prompt stanno in [`src/main/resources/prompts/`](src/main/resources/prompts). Email, telefoni e tessere fedeltà
+vengono sostituiti da segnaposto prima di inviare una recensione; i nomi di persona no.
+Il controllo dei numeri non verifica che siano attribuiti al negozio giusto: il report va riletto.
+
+La scelta del modello è documentata in [`docs/model-choice.md`](docs/model-choice.md). Per misurare:
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=io.github.auticad.retail.tools.ModelEvaluation" "-Dexec.args=gemma3:1b llama3.2:1b llama3.2:latest"
+```
+
 ## Test
 
 ```bash
@@ -78,7 +125,8 @@ mvn verify     # in più i test di integrazione (*IT) su un PostgreSQL usa e get
 ```
 
 I test di integrazione richiedono Docker acceso; se non lo è vengono saltati e `mvn verify` resta verde.
-Nessun test usa Internet: il meteo viene letto da un file JSON di esempio.
+Nessun test usa Internet né un modello vero: il meteo viene letto da un file JSON di esempio, il modello è sostituito
+da un oggetto finto e il client HTTP è provato contro un server locale.
 
 ## Struttura
 
@@ -89,9 +137,12 @@ db/migrations/             V2__categories.sql: schema v2
 db/queries/                query analitiche, una per file
 db/reference/              schema completo della catena (esercizio, non usato dal programma)
 data/sales.csv             vendite sintetiche set–nov 2026 (5.019 righe)
+data/reviews.csv           50 recensioni inventate
 docs/er-diagram.md         modello E-R e decisioni di modellazione
+docs/model-choice.md       criteri, pesi e misure per la scelta del modello
 docs/company/              procedure aziendali usate dal RAG (guida F)
 src/main/java/io/github/auticad/retail/
+├── ai/                     client del modello, prompt, commento KPI, recensioni, report, valutazione
 ├── weather/                client Open-Meteo, DailyWeather, City, StoreLocations
 ├── db/                     Db (connessioni), JdbcSalesWriter (import transazionale)
 ├── source/                 CsvSalesSource, JdbcSalesSource, ...
@@ -104,7 +155,8 @@ src/test/java/io/github/auticad/retail/
 ## Dati
 
 Tutti i dati sono **sintetici**: negozi, prodotti e vendite sono inventati e generati con seme fisso (2026),
-quindi chiunque cloni il repository ottiene gli stessi numeri. Nessun dato personale o aziendale reale.
+quindi chiunque cloni il repository ottiene gli stessi numeri. Anche le recensioni sono inventate, compresi
+email, telefoni e codici tessera di prova. Nessun dato personale o aziendale reale.
 
 ## Dati meteo
 

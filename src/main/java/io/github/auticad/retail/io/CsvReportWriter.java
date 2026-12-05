@@ -1,5 +1,8 @@
 package io.github.auticad.retail.io;
 
+import io.github.auticad.retail.ai.Pseudonymizer;
+import io.github.auticad.retail.ai.Review;
+import io.github.auticad.retail.ai.ReviewClassifier;
 import io.github.auticad.retail.service.CategoryKpi;
 import io.github.auticad.retail.service.StoreRevenue;
 
@@ -9,6 +12,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
@@ -41,6 +45,32 @@ public final class CsvReportWriter {
                         String.valueOf(r.skus())))
                 .toList();
         return write(out, line("categoria", "fatturato", "margine", "margine_pct", "sku"), lines);
+    }
+
+    /**
+     * Esito della classificazione, una riga per recensione, per la revisione a campione.
+     * Il testo è quello pseudonimizzato: nel file non finiscono email, telefoni o tessere.
+     */
+    public static Path writeReviews(List<Review> reviews, List<ReviewClassifier.Classification> results, Path out)
+            throws IOException {
+        if (reviews.size() != results.size()) {
+            throw new IllegalArgumentException("recensioni ed esiti non corrispondono: "
+                    + reviews.size() + " e " + results.size());
+        }
+        List<String> lines = new ArrayList<>();
+        for (int i = 0; i < reviews.size(); i++) {
+            Review r = reviews.get(i);
+            ReviewClassifier.Classification c = results.get(i);
+            lines.add(line(untrusted(r.id()), untrusted(r.storeId()), r.date().toString(), c.categoria(), c.sentiment(),
+                    c.daRivedere() ? "si" : "no", untrusted(Pseudonymizer.mask(c.motivo()).text()),
+                    untrusted(Pseudonymizer.mask(r.text()).text())));
+        }
+        return write(out, line("id", "negozio", "data", "categoria", "sentiment", "da_rivedere", "motivo", "testo"), lines);
+    }
+
+    /** Un testo scritto da altri che inizia come una formula verrebbe eseguito da Excel: un apostrofo lo disinnesca. */
+    static String untrusted(String text) {
+        return !text.isEmpty() && "=+-@\t\r".indexOf(text.charAt(0)) >= 0 ? "'" + text : text;
     }
 
     private static Path write(Path out, String header, List<String> lines) throws IOException {

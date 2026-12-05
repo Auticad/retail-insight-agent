@@ -7,7 +7,7 @@
   <groupId>io.github.auticad</groupId>
   <!-- artifactId diverso dal repository: in Eclipse i due progetti possono stare nello stesso workspace -->
   <artifactId>retail-insight-agent</artifactId>
-  <version>0.4.1-SNAPSHOT</version>
+  <version>0.5.0-SNAPSHOT</version>
   <name>Retail Insight Agent</name>
   <description>Analisi delle vendite di una catena di negozi con agente AI</description>
 
@@ -18,6 +18,8 @@
     <jackson.version>2.21.2</jackson.version>
     <postgresql.version>42.7.10</postgresql.version>
     <testcontainers.version>2.0.5</testcontainers.version>
+    <!-- programma avviato da "mvn exec:java"; si cambia con -Dexec.mainClass=... -->
+    <exec.mainClass>io.github.auticad.retail.App</exec.mainClass>
   </properties>
 
   <dependencies>
@@ -92,9 +94,6 @@
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
         <version>3.6.4</version>
-        <configuration>
-          <mainClass>io.github.auticad.retail.App</mainClass>
-        </configuration>
       </plugin>
     </plugins>
   </build>

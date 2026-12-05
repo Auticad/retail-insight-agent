@@ -1,5 +1,16 @@
 package io.github.auticad.retail;
 
+import io.github.auticad.retail.ai.CommentKpi;
+import io.github.auticad.retail.ai.KpiComment;
+import io.github.auticad.retail.ai.KpiSnapshot;
+import io.github.auticad.retail.ai.LlmClient;
+import io.github.auticad.retail.ai.LlmException;
+import io.github.auticad.retail.ai.MonthlyReport;
+import io.github.auticad.retail.ai.NumberGuard;
+import io.github.auticad.retail.ai.OpenAiCompatibleClient;
+import io.github.auticad.retail.ai.Review;
+import io.github.auticad.retail.ai.ReviewClassifier;
+import io.github.auticad.retail.ai.ReviewFile;
 import io.github.auticad.retail.db.Db;
 import io.github.auticad.retail.db.JdbcSalesWriter;
 import io.github.auticad.retail.exception.DataImportException;
@@ -48,6 +59,7 @@ import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.TextStyle;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -55,6 +67,8 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Scanner;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Retail Insight Agent: menu da console.
@@ -65,9 +79,11 @@ import java.util.Scanner;
  */
 public class App {
 
-    static final String VERSIONE = "0.4.1-SNAPSHOT";
+    static final String VERSIONE = "0.5.0-SNAPSHOT";
     static final Path FILE_VENDITE = Path.of("data", "sales.csv");
     static final Path CARTELLA_REPORT = Path.of("output");
+    static final Path FILE_RECENSIONI = Path.of("data", "reviews.csv");
+    private static final double TEMPERATURA_LLM = 0.1;      // bassa: commenti e classificazioni devono essere stabili
     private static final int MAX_ERRORI_MOSTRATI = 5;
 
     private final ConsoleIO io;
@@ -75,6 +91,8 @@ public class App {
     private final Path fileVendite;
     private final Db db;
     private final WeatherClient meteo;
+    private final Supplier<LlmClient> modello;
+    private final Path cartellaReport;
     private final Repository<Product, String> prodotti;
     private final Repository<Store, String> negozi;
     private List<Sale> vendite;              // non final: la voce 13 cambia sorgente a programma acceso
@@ -84,13 +102,25 @@ public class App {
         this(io, oggi, fileVendite, Db.fromEnv(), WeatherClient.openMeteo());
     }
 
-    /** Costruttore completo: database e servizio meteo arrivano da fuori, così i test li sostituiscono. */
     App(ConsoleIO io, LocalDate oggi, Path fileVendite, Db db, WeatherClient meteo) {
+        this(io, oggi, fileVendite, db, meteo,
+                () -> OpenAiCompatibleClient.fromEnv(TEMPERATURA_LLM, true), CARTELLA_REPORT);
+    }
+
+    /**
+     * Costruttore completo: database, servizio meteo e modello arrivano da fuori, così i test li sostituiscono.
+     * Il modello è un Supplier perché si crea solo quando serve: una LLM_BASE_URL errata non deve impedire
+     * l'avvio del programma.
+     */
+    App(ConsoleIO io, LocalDate oggi, Path fileVendite, Db db, WeatherClient meteo,
+        Supplier<LlmClient> modello, Path cartellaReport) {
         this.io = io;
         this.oggi = oggi;
         this.fileVendite = fileVendite;
         this.db = db;
         this.meteo = meteo;
+        this.modello = modello;
+        this.cartellaReport = cartellaReport;
         this.prodotti = DemoData.productRepository(oggi);
         this.negozi = DemoData.storeRepository();
         impostaVendite(caricaVendite(fileVendite));
@@ -137,7 +167,7 @@ public class App {
         while (scelta != 0) {
             stampaMenu();
             try {
-                scelta = io.readInt("Scelta: ", 0, 15);
+                scelta = io.readInt("Scelta: ", 0, 18);
                 esegui(scelta);
             } catch (NoSuchElementException e) {
                 io.println("Input terminato.");          // Ctrl+Z / Ctrl+D: non c'è più nulla da leggere
@@ -146,6 +176,8 @@ public class App {
                 io.println("Errore: " + e.getMessage()); // l'operazione fallisce, il menu no
             } catch (WeatherException e) {
                 io.println("Servizio meteo non disponibile: " + e.getMessage());
+            } catch (LlmException e) {
+                io.println("Modello linguistico non disponibile: " + e.getMessage());
             }
         }
     }
@@ -167,6 +199,9 @@ public class App {
             case 13 -> cambiaSorgente();
             case 14 -> importaCsvNelDatabase();
             case 15 -> analisiDalDatabase();
+            case 16 -> commentaKpi();
+            case 17 -> analizzaRecensioni();
+            case 18 -> reportMensile();
             case 0 -> io.println("Arrivederci.");
             default -> io.println("Scelta non prevista: " + scelta);  // non raggiungibile grazie a readInt
         }
@@ -189,6 +224,9 @@ public class App {
         io.println("13) Sorgente dati: CSV / database");
         io.println("14) Importa il CSV nel database");
         io.println("15) Analisi calcolate dal database");
+        io.println("16) Commenta i KPI del mese (modello AI)");
+        io.println("17) Analizza recensioni (modello AI)");
+        io.println("18) Report mensile verificato (modello AI)");
         io.println(" 0) Esci");
     }
 
@@ -345,9 +383,9 @@ public class App {
         Periodo periodo = leggiPeriodo();
         String suffisso = periodo.dal() + "_" + periodo.al() + ".csv";
         Path negoziCsv = CsvReportWriter.writeStoreRevenue(
-                analytics.revenueByStore(periodo.dal(), periodo.al()), CARTELLA_REPORT.resolve("negozi_" + suffisso));
+                analytics.revenueByStore(periodo.dal(), periodo.al()), cartellaReport.resolve("negozi_" + suffisso));
         Path categorieCsv = CsvReportWriter.writeCategoryKpi(
-                analytics.marginByCategory(periodo.dal(), periodo.al()), CARTELLA_REPORT.resolve("categorie_" + suffisso));
+                analytics.marginByCategory(periodo.dal(), periodo.al()), cartellaReport.resolve("categorie_" + suffisso));
         io.println("Report scritti: " + negoziCsv.toAbsolutePath());
         io.println("                " + categorieCsv.toAbsolutePath());
     }
@@ -476,6 +514,99 @@ public class App {
                 }
             }
         }
+    }
+
+    // ----- modello linguistico (guida E) -----
+
+    /** I KPI li calcola il database; il modello li trasforma in un commento, che il codice valida. */
+    private void commentaKpi() throws DatabaseException {
+        KpiSnapshot kpi = leggiKpiDelMese();
+        io.print(kpi.table());
+        KpiComment c = CommentKpi.comment(apriModello(), kpi.table());
+        io.println("");
+        io.println("Tendenza: " + c.tendenza());
+        io.println(c.sintesi());
+        c.daVerificare().forEach(v -> io.println(" - " + v));
+        List<String> estranei = NumberGuard.unsupported(
+                c.sintesi() + "\n" + String.join("\n", c.daVerificare()), kpi.numbers(), kpi.percentages());
+        if (!estranei.isEmpty()) {
+            io.println("Attenzione, numeri senza riscontro nei dati: " + String.join("; ", estranei));
+        }
+        io.println("Testo generato da un modello AI: rileggilo. La voce 18 chiede anche la correzione e salva il report.");
+    }
+
+    private void analizzaRecensioni() throws DataImportException, IOException {
+        List<Review> recensioni = ReviewFile.load(FILE_RECENSIONI);
+        if (recensioni.isEmpty()) {
+            io.println("Nessuna recensione in " + FILE_RECENSIONI + ".");
+            return;
+        }
+        int n = io.readInt("Quante recensioni analizzare (1-" + recensioni.size() + "): ", 1, recensioni.size());
+        ReviewClassifier classificatore = new ReviewClassifier(apriModello());
+        List<Review> scelte = recensioni.subList(0, n);
+        List<ReviewClassifier.Classification> esiti = new ArrayList<>();
+        for (Review r : scelte) {
+            try {
+                esiti.add(classificatore.classify(r.text()));
+            } catch (LlmException e) {
+                if (esiti.isEmpty()) {
+                    throw e;
+                }
+                // minuti di lavoro già fatti non si buttano: si prosegue con ciò che c'è, dichiarandolo
+                io.println("Interrotto dopo " + esiti.size() + " recensioni su " + n + ": " + e.getMessage());
+                break;
+            }
+            if (esiti.size() % 10 == 0) {
+                io.println("  " + esiti.size() + "/" + n + " classificate");
+            }
+        }
+        scelte = scelte.subList(0, esiti.size());
+        stampaTabellaRecensioni(ReviewClassifier.crosstab(esiti));
+        long daRivedere = esiti.stream().filter(ReviewClassifier.Classification::daRivedere).count();
+        io.println("Da rivedere a mano (risposta del modello non accettata): " + daRivedere);
+        Path file = CsvReportWriter.writeReviews(scelte, esiti, cartellaReport.resolve("recensioni_classificate.csv"));
+        io.println("Dettaglio scritto in " + file.toAbsolutePath());
+    }
+
+    private void stampaTabellaRecensioni(Map<String, Map<String, Long>> tabella) {
+        String intestazione = ReviewClassifier.SENTIMENT.stream()
+                .map(s -> String.format("%9s", s)).collect(Collectors.joining(" "));
+        io.println(String.format("%-10s %s", "Categoria", intestazione));
+        for (String categoria : ReviewClassifier.CATEGORIE) {
+            Map<String, Long> riga = tabella.getOrDefault(categoria, Map.of());
+            String conteggi = ReviewClassifier.SENTIMENT.stream()
+                    .map(s -> String.format("%9d", riga.getOrDefault(s, 0L))).collect(Collectors.joining(" "));
+            io.println(String.format("%-10s %s", categoria, conteggi));
+        }
+    }
+
+    /** Come la voce 16, ma controlla i numeri citati e salva il risultato in un file Markdown. */
+    private void reportMensile() throws DatabaseException, IOException {
+        KpiSnapshot kpi = leggiKpiDelMese();
+        LlmClient llm = apriModello();
+        MonthlyReport.Result esito = MonthlyReport.generate(llm, kpi);
+        Path file = MonthlyReport.write(cartellaReport, kpi, esito, llm.describe());
+        if (esito.verified()) {
+            io.println("Tutti i numeri citati risultano nei dati" + (esito.regenerated() ? " (dopo una correzione)." : "."));
+        } else {
+            io.println("Attenzione, numeri senza riscontro nei dati: " + String.join("; ", esito.unsupported()));
+        }
+        io.println("Report scritto in " + file.toAbsolutePath() + ": rileggilo prima di inoltrarlo.");
+    }
+
+    private KpiSnapshot leggiKpiDelMese() throws DatabaseException {
+        LocalDate giorno = io.readDate("Un giorno del mese da commentare", analytics.lastDate().orElse(oggi));
+        Map<String, String> nomi = negozi.findAll().stream().collect(Collectors.toMap(Store::getId, Store::getName));
+        return KpiSnapshot.of(new JdbcAnalyticsRepository(db).monthOverMonth(), YearMonth.from(giorno), nomi);
+    }
+
+    private LlmClient apriModello() {
+        LlmClient llm = modello.get();
+        io.println("Interrogo " + llm.describe() + "; un modello locale può impiegare decine di secondi.");
+        if (!llm.isLocal()) {
+            io.println("Attenzione: il modello non è su questo computer, i testi inviati escono dal tuo perimetro.");
+        }
+        return llm;
     }
 
     /** Intervallo di date con estremi inclusi. */

@@ -57,6 +57,16 @@ public final class NumberGuard {
         return bad;
     }
 
+    /** Tutti i numeri scritti nel testo (in valore assoluto), con la stessa lettura italiana usata dal controllo. */
+    public static List<Double> numbersIn(String text) {
+        List<Double> out = new ArrayList<>();
+        Matcher m = NUMBER.matcher(text);
+        while (m.find()) {
+            out.add(Math.abs(Double.parseDouble(normalize(m.group()))));
+        }
+        return out;
+    }
+
     /** Dalla scrittura italiana a quella di Java: «1.234,56» diventa «1234.56». */
     private static String normalize(String s) {
         if (THOUSANDS.matcher(s).matches()) {

@@ -1,0 +1,14 @@
+Smista le domande di un responsabile commerciale di una catena di negozi di abbigliamento.
+Scegli UNA sola rotta:
+- DATA: servono cifre sulle vendite (fatturato, margini, classifiche, confronti tra mesi o negozi, prodotti e categorie);
+- POLICY: serve una regola o una procedura aziendale (resi, sconti, orari, inventario, trasferimenti, privacy, cassa, promozioni);
+- BOTH: servono sia cifre sulle vendite sia una regola o una procedura;
+- OUT_OF_SCOPE: tutto il resto (meteo, cucina, sport, programmazione, opinioni, saluti).
+
+Rispondi solo con un oggetto JSON, per esempio {"route":"DATA"}. Nessun altro testo.
+
+Esempi:
+Quanto ha fatturato Desio a novembre? -> {"route":"DATA"}
+Posso rendere un maglione pagato con lo sconto del 40%? -> {"route":"POLICY"}
+Seregno ha perso fatturato a novembre: il responsabile può fare sconti del 25% per recuperare? -> {"route":"BOTH"}
+Che tempo fa domani a Monza? -> {"route":"OUT_OF_SCOPE"}

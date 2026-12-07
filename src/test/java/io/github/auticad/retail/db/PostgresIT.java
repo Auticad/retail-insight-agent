@@ -2,6 +2,7 @@ package io.github.auticad.retail.db;
 
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
 import org.junit.jupiter.api.BeforeAll;
@@ -18,6 +19,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Base dei test di integrazione: un PostgreSQL 16 vero, usa e getta, avviato da Testcontainers.
+ *
+ * L'immagine è pgvector/pgvector:pg16 (PostgreSQL 16 con l'estensione pgvector): serve ai test del RAG e per il resto si comporta come postgres:16.
  *
  * Un solo container per tutta l'esecuzione (si avvia in qualche secondo, ripeterlo per ogni classe costerebbe minuti).
  * L'isolamento tra le classi non lo dà il container ma il database: ogni classe lavora su una copia nuova,
@@ -37,7 +40,7 @@ public abstract class PostgresIT {
         assumeTrue(DockerClientFactory.instance().isDockerAvailable(),
                 "Docker non disponibile: test di integrazione saltati");
         if (postgres == null) {
-            postgres = new PostgreSQLContainer("postgres:16-alpine")
+            postgres = new PostgreSQLContainer(DockerImageName.parse("pgvector/pgvector:pg16").asCompatibleSubstituteFor("postgres"))
                     .withDatabaseName("retail")
                     .withUsername("retail")
                     .withPassword("retail_test")

@@ -45,4 +45,11 @@ class NumberGuardTest {
     void codesAreNotNumbers() {
         assertEquals(List.of(), check("Il prodotto GI-06 nel negozio S1, report_2"));
     }
+
+    @Test
+    void numbersInReadsTheItalianNotationAndIgnoresTheSign() {
+        assertEquals(List.of(78659.48, 10.56, 24.0, 17.0, 0.0),
+                NumberGuard.numbersIn("Monza: 78.659,48 € (-10,56%) il 24 dicembre alle 17:00"));
+        assertEquals(List.of(), NumberGuard.numbersIn("Nessuna cifra, solo il codice GI-06"));
+    }
 }

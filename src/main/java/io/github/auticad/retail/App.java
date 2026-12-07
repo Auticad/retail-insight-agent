@@ -1,5 +1,9 @@
 package io.github.auticad.retail;
 
+import io.github.auticad.retail.assistant.AgentModes;
+import io.github.auticad.retail.assistant.Answer;
+import io.github.auticad.retail.assistant.AssistantFactory;
+import io.github.auticad.retail.assistant.InsightAssistant;
 import io.github.auticad.retail.agent.Agent;
 import io.github.auticad.retail.agent.AgentDb;
 import io.github.auticad.retail.agent.AgentResult;
@@ -34,9 +38,14 @@ import io.github.auticad.retail.db.JdbcSalesWriter;
 import io.github.auticad.retail.exception.DataImportException;
 import io.github.auticad.retail.exception.DatabaseException;
 import io.github.auticad.retail.exception.InsufficientStockException;
+import io.github.auticad.retail.io.ConsoleCharset;
 import io.github.auticad.retail.io.ConsoleIO;
 import io.github.auticad.retail.io.CsvReportWriter;
 import io.github.auticad.retail.model.PerishableProduct;
+import io.github.auticad.retail.rag.EmbeddingClient;
+import io.github.auticad.retail.rag.OpenAiEmbeddingClient;
+import io.github.auticad.retail.rag.PgVectorStore;
+import io.github.auticad.retail.rag.RagService;
 import io.github.auticad.retail.model.Product;
 import io.github.auticad.retail.model.Sale;
 import io.github.auticad.retail.model.Store;
@@ -98,13 +107,14 @@ import java.util.stream.Collectors;
  */
 public class App {
 
-    static final String VERSIONE = "0.6.0-SNAPSHOT";
+    static final String VERSIONE = "1.0.0";
     static final Path FILE_VENDITE = Path.of("data", "sales.csv");
     static final Path CARTELLA_REPORT = Path.of("output");
     static final Path FILE_RECENSIONI = Path.of("data", "reviews.csv");
     private static final double TEMPERATURA_LLM = 0.1;      // bassa: commenti e classificazioni devono essere stabili
     private static final int MAX_ERRORI_MOSTRATI = 5;
     static final Path CARTELLA_LOG = Path.of("logs");
+    static final Path CARTELLA_DOCUMENTI = Path.of("docs", "company");
     private static final int MAX_GIRI_AGENTE = 8;
     private static final int TOKEN_MEMORIA_AGENTE = 2_000;
 
@@ -141,13 +151,24 @@ public class App {
     }
 
     /**
-     * Le tre cose che servono solo all'agente: il modello con gli strumenti, il database di sola lettura e la cartella delle tracce.
+     * Ciò che serve solo all'agente e all'assistente: il modello con gli strumenti, il database di sola lettura,
+     * la cartella delle tracce, il modello che scrive testo libero, quello degli embedding e la cartella dei documenti.
      *
      * @param modelloStrumenti creato solo quando serve, come {@code modello}
      * @param dbSolaLettura    il database visto dagli strumenti: un utente che può leggere ma non scrivere
      * @param cartellaLog      dove si scrive il registro delle richieste
+     * @param modelloTesto     lo stesso modello senza il formato JSON forzato: compone e riscrive le risposte
+     * @param embedding        il modello che trasforma i testi in vettori (si crea solo quando serve)
+     * @param cartellaDocumenti i documenti aziendali da indicizzare
      */
-    record ConfigurazioneAgente(Supplier<ToolLlm> modelloStrumenti, Db dbSolaLettura, Path cartellaLog) {
+    record ConfigurazioneAgente(Supplier<ToolLlm> modelloStrumenti, Db dbSolaLettura, Path cartellaLog,
+                                Supplier<LlmClient> modelloTesto, Supplier<EmbeddingClient> embedding, Path cartellaDocumenti) {
+
+        /** Per i test e per l'uso di tutti i giorni: modello di testo, embedding e documenti arrivano dall'ambiente. */
+        ConfigurazioneAgente(Supplier<ToolLlm> modelloStrumenti, Db dbSolaLettura, Path cartellaLog) {
+            this(modelloStrumenti, dbSolaLettura, cartellaLog, () -> OpenAiCompatibleClient.fromEnv(TEMPERATURA_LLM, false),
+                    OpenAiEmbeddingClient::fromEnv, CARTELLA_DOCUMENTI);
+        }
 
         static ConfigurazioneAgente daAmbiente() {
             return new ConfigurazioneAgente(() -> ToolChatClient.fromEnv(TEMPERATURA_LLM), AgentDb.readOnlyFromEnv(), CARTELLA_LOG);
@@ -179,7 +200,16 @@ public class App {
     }
 
     public static void main(String[] args) {
-        ConsoleIO io = new ConsoleIO(new Scanner(System.in), System.out);
+        java.nio.charset.Charset console = ConsoleCharset.detect().orElse(null);
+        java.io.PrintStream out = System.out;
+        Scanner in;
+        if (console == null) {
+            in = new Scanner(System.in);
+        } else {
+            out = new java.io.PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), true, console);
+            in = new Scanner(System.in, console);
+        }
+        ConsoleIO io = new ConsoleIO(in, out);
         io.println("=== Retail Insight Agent v" + VERSIONE + " ===");
         new App(io, LocalDate.now(), FILE_VENDITE).run();
     }
@@ -210,7 +240,7 @@ public class App {
         while (scelta != 0) {
             stampaMenu();
             try {
-                scelta = io.readInt("Scelta: ", 0, 19);
+                scelta = io.readInt("Scelta: ", 0, 21);
                 esegui(scelta);
             } catch (NoSuchElementException e) {
                 io.println("Input terminato.");          // Ctrl+Z / Ctrl+D: non c'è più nulla da leggere
@@ -246,6 +276,8 @@ public class App {
             case 17 -> analizzaRecensioni();
             case 18 -> reportMensile();
             case 19 -> chiediAllAgente();
+            case 20 -> indicizzaDocumenti();
+            case 21 -> chiediAllAssistente();
             case 0 -> io.println("Arrivederci.");
             default -> io.println("Scelta non prevista: " + scelta);  // non raggiungibile grazie a readInt
         }
@@ -272,6 +304,8 @@ public class App {
         io.println("17) Analizza recensioni (modello AI)");
         io.println("18) Report mensile verificato (modello AI)");
         io.println("19) Chiedi all'agente (modello AI e strumenti)");
+        io.println("20) Indicizza i documenti aziendali (embedding e pgvector)");
+        io.println("21) Chiedi all'assistente (dati e documenti)");
         io.println(" 0) Esci");
     }
 
@@ -707,6 +741,79 @@ public class App {
             } catch (ToolsNotSupportedException e) {
                 io.println(e.getMessage());
                 return;                                  // riprovare con lo stesso modello darebbe lo stesso errore
+            } catch (LlmException e) {
+                io.println("Modello linguistico non disponibile: " + e.getMessage());
+            }
+        }
+    }
+
+    // ----- documenti e assistente -----
+
+    /**
+     * Legge i documenti aziendali, li divide in frammenti, calcola un vettore per ciascuno e li salva su pgvector.
+     * Va rifatta a ogni modifica dei documenti e a ogni cambio del modello di embedding.
+     */
+    private void indicizzaDocumenti() throws IOException, DatabaseException {
+        EmbeddingClient embedding = agente.embedding().get();
+        io.println("Indicizzo i documenti di " + agente.cartellaDocumenti() + " con " + embedding + ".");
+        if (!embedding.isLocal()) {
+            io.println("Attenzione: il modello di embedding non è su questo computer, il testo dei documenti esce dal tuo perimetro.");
+        }
+        RagService rag = new RagService(embedding, new PgVectorStore(db, embedding.dimensions()));
+        RagService.IndexReport report = rag.indexDirectory(agente.cartellaDocumenti());
+        io.println(String.format(Locale.ITALY, "%d documenti, %d frammenti salvati.", report.documents(), report.chunks()));
+        for (RagService.Quarantined q : report.quarantined()) {
+            io.println("  IN QUARANTENA " + q.source() + " #" + q.index() + " (" + String.join("; ", q.reasons()) + "): da leggere prima di indicizzarlo");
+        }
+    }
+
+    /**
+     * Conversazione con l'assistente: un router smista la domanda ai dati, ai documenti o a entrambi.
+     * Le modalità sono quelle dell'agente (1 tool calling, 2 ReAct, 3 azioni JSON).
+     */
+    private void chiediAllAssistente() throws DatabaseException {
+        io.println("Modalità: 1) tool calling nativo   2) ReAct testuale   3) azioni JSON");
+        String modalita = AgentModes.ALL.get(io.readInt("Modalità: ", 1, 3) - 1);
+        EmbeddingClient embedding = agente.embedding().get();
+        PgVectorStore vettori = new PgVectorStore(agente.dbSolaLettura(), embedding.dimensions());
+        if (vettori.count() == 0) {
+            io.println("Nessun documento indicizzato: usa prima la voce 20.");
+            return;
+        }
+        RagService rag = new RagService(embedding, vettori);
+        RetailData dati = RetailData.from(new JdbcAnalyticsRepository(agente.dbSolaLettura()));
+        ToolLlm strumenti = agente.modelloStrumenti().get();
+        LlmClient json = apriModello();
+        Consumer<AgentStep> mostra = passo -> io.println("  · " + passo);
+        InsightAssistant assistente = AssistantFactory.create(modalita, strumenti, json, agente.modelloTesto().get(), dati, rag,
+                oggi, analytics.firstDate().orElse(oggi), analytics.lastDate().orElse(oggi), MAX_GIRI_AGENTE, mostra);
+        TraceLog registro = new TraceLog(agente.cartellaLog());
+
+        io.println("Scrivi una domanda sui dati o sulle regole aziendali (invio vuoto per tornare al menu).");
+        while (true) {
+            String domanda = io.readOptional("Domanda> ");
+            if (domanda.isEmpty()) {
+                return;
+            }
+            try {
+                Answer risposta = assistente.ask(domanda);
+                io.println(risposta.text());
+                io.println(String.format(Locale.ITALY, "[rotta %s%s · %d chiamate al modello, %d strumenti, %,d token in ingresso e %,d in uscita%s]",
+                        risposta.route(), risposta.routeFallback() ? " (ripiego)" : "", risposta.modelCalls(), risposta.toolCalls(),
+                        risposta.inputTokens(), risposta.outputTokens(), risposta.complete() ? "" : "; risposta INCOMPLETA"));
+                if (!risposta.sources().isEmpty()) {
+                    io.println("Fonti: " + String.join(", ", risposta.sources()));
+                }
+                if (!risposta.verified()) {
+                    io.println("ATTENZIONE: risposta non verificata. Numeri non spiegati dagli strumenti: " + risposta.unsupportedNumbers()
+                            + "; documenti citati ma mai letti: " + risposta.unknownCitations() + ". Controllala prima di usarla.");
+                }
+                registro.append("assistente " + modalita, strumenti.describe(), domanda,
+                        new AgentResult(risposta.text(), List.of(), risposta.modelCalls(), risposta.inputTokens(), risposta.outputTokens(),
+                                risposta.complete() && risposta.verified()));
+            } catch (ToolsNotSupportedException e) {
+                io.println(e.getMessage());
+                return;
             } catch (LlmException e) {
                 io.println("Modello linguistico non disponibile: " + e.getMessage());
             }

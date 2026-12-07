@@ -1,5 +1,23 @@
 package io.github.auticad.retail;
 
+import io.github.auticad.retail.agent.Agent;
+import io.github.auticad.retail.agent.AgentDb;
+import io.github.auticad.retail.agent.AgentResult;
+import io.github.auticad.retail.agent.AgentRunner;
+import io.github.auticad.retail.agent.AgentStep;
+import io.github.auticad.retail.agent.ChatSession;
+import io.github.auticad.retail.agent.JdbcMemoryStore;
+import io.github.auticad.retail.agent.JsonActionAgent;
+import io.github.auticad.retail.agent.Prompts;
+import io.github.auticad.retail.agent.ReactAgent;
+import io.github.auticad.retail.agent.RetailData;
+import io.github.auticad.retail.agent.RetailTools;
+import io.github.auticad.retail.agent.Tool;
+import io.github.auticad.retail.agent.ToolChatClient;
+import io.github.auticad.retail.agent.ToolLlm;
+import io.github.auticad.retail.agent.ToolsNotSupportedException;
+import io.github.auticad.retail.agent.TokenWindowMemory;
+import io.github.auticad.retail.agent.TraceLog;
 import io.github.auticad.retail.ai.CommentKpi;
 import io.github.auticad.retail.ai.KpiComment;
 import io.github.auticad.retail.ai.KpiSnapshot;
@@ -67,6 +85,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Scanner;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -79,12 +98,15 @@ import java.util.stream.Collectors;
  */
 public class App {
 
-    static final String VERSIONE = "0.5.0-SNAPSHOT";
+    static final String VERSIONE = "0.6.0-SNAPSHOT";
     static final Path FILE_VENDITE = Path.of("data", "sales.csv");
     static final Path CARTELLA_REPORT = Path.of("output");
     static final Path FILE_RECENSIONI = Path.of("data", "reviews.csv");
     private static final double TEMPERATURA_LLM = 0.1;      // bassa: commenti e classificazioni devono essere stabili
     private static final int MAX_ERRORI_MOSTRATI = 5;
+    static final Path CARTELLA_LOG = Path.of("logs");
+    private static final int MAX_GIRI_AGENTE = 8;
+    private static final int TOKEN_MEMORIA_AGENTE = 2_000;
 
     private final ConsoleIO io;
     private final LocalDate oggi;
@@ -92,6 +114,7 @@ public class App {
     private final Db db;
     private final WeatherClient meteo;
     private final Supplier<LlmClient> modello;
+    private final ConfigurazioneAgente agente;
     private final Path cartellaReport;
     private final Repository<Product, String> prodotti;
     private final Repository<Store, String> negozi;
@@ -114,6 +137,26 @@ public class App {
      */
     App(ConsoleIO io, LocalDate oggi, Path fileVendite, Db db, WeatherClient meteo,
         Supplier<LlmClient> modello, Path cartellaReport) {
+        this(io, oggi, fileVendite, db, meteo, modello, cartellaReport, ConfigurazioneAgente.daAmbiente());
+    }
+
+    /**
+     * Le tre cose che servono solo all'agente: il modello con gli strumenti, il database di sola lettura e la cartella delle tracce.
+     *
+     * @param modelloStrumenti creato solo quando serve, come {@code modello}
+     * @param dbSolaLettura    il database visto dagli strumenti: un utente che può leggere ma non scrivere
+     * @param cartellaLog      dove si scrive il registro delle richieste
+     */
+    record ConfigurazioneAgente(Supplier<ToolLlm> modelloStrumenti, Db dbSolaLettura, Path cartellaLog) {
+
+        static ConfigurazioneAgente daAmbiente() {
+            return new ConfigurazioneAgente(() -> ToolChatClient.fromEnv(TEMPERATURA_LLM), AgentDb.readOnlyFromEnv(), CARTELLA_LOG);
+        }
+    }
+
+    App(ConsoleIO io, LocalDate oggi, Path fileVendite, Db db, WeatherClient meteo,
+        Supplier<LlmClient> modello, Path cartellaReport, ConfigurazioneAgente agente) {
+        this.agente = agente;
         this.io = io;
         this.oggi = oggi;
         this.fileVendite = fileVendite;
@@ -167,7 +210,7 @@ public class App {
         while (scelta != 0) {
             stampaMenu();
             try {
-                scelta = io.readInt("Scelta: ", 0, 18);
+                scelta = io.readInt("Scelta: ", 0, 19);
                 esegui(scelta);
             } catch (NoSuchElementException e) {
                 io.println("Input terminato.");          // Ctrl+Z / Ctrl+D: non c'è più nulla da leggere
@@ -202,6 +245,7 @@ public class App {
             case 16 -> commentaKpi();
             case 17 -> analizzaRecensioni();
             case 18 -> reportMensile();
+            case 19 -> chiediAllAgente();
             case 0 -> io.println("Arrivederci.");
             default -> io.println("Scelta non prevista: " + scelta);  // non raggiungibile grazie a readInt
         }
@@ -227,6 +271,7 @@ public class App {
         io.println("16) Commenta i KPI del mese (modello AI)");
         io.println("17) Analizza recensioni (modello AI)");
         io.println("18) Report mensile verificato (modello AI)");
+        io.println("19) Chiedi all'agente (modello AI e strumenti)");
         io.println(" 0) Esci");
     }
 
@@ -598,6 +643,79 @@ public class App {
         LocalDate giorno = io.readDate("Un giorno del mese da commentare", analytics.lastDate().orElse(oggi));
         Map<String, String> nomi = negozi.findAll().stream().collect(Collectors.toMap(Store::getId, Store::getName));
         return KpiSnapshot.of(new JdbcAnalyticsRepository(db).monthOverMonth(), YearMonth.from(giorno), nomi);
+    }
+
+    // ----- agente -----
+
+    /**
+     * Conversazione con l'agente. Tre modalità, per provare la stessa logica con modelli diversi:
+     * 1 tool calling nativo (serve un modello con supporto agli strumenti, per esempio llama3.2),
+     * 2 ReAct testuale e 3 azioni JSON (funzionano con qualunque modello, anche gemma3:1b).
+     */
+    private void chiediAllAgente() {
+        io.println("Modalità: 1) tool calling nativo   2) ReAct testuale   3) azioni JSON");
+        int modalita = io.readInt("Modalità: ", 1, 3);
+        boolean memoriaLunga = io.readYesNo("Attivare la memoria a lungo termine (preferenze salvate sul database)?");
+        String utente = valoreUtente();
+
+        // gli strumenti sui dati usano l'utente di sola lettura; la memoria usa la connessione normale, con lo user_id fissato qui
+        List<Tool> strumenti = new ArrayList<>(new RetailTools(RetailData.from(new JdbcAnalyticsRepository(agente.dbSolaLettura()))).all());
+        if (memoriaLunga) {
+            strumenti.addAll(new JdbcMemoryStore(db).toolsFor(utente));
+        }
+        String prompt = Prompts.dataAnalyst(oggi, analytics.firstDate().orElse(oggi), analytics.lastDate().orElse(oggi));
+        if (memoriaLunga) {
+            prompt += "\nAll'inizio di ogni conversazione chiama recall per conoscere le preferenze dell'utente e rispettale; "
+                    + "quando l'utente esprime una preferenza stabile, salvala con remember.";
+        }
+        Consumer<AgentStep> mostra = passo -> io.println("  · " + passo);
+        String nomeModello;
+        AgentRunner runner;
+        if (modalita == 3) {
+            LlmClient llm = apriModello();
+            nomeModello = llm.describe();
+            runner = new JsonActionAgent(llm, strumenti, prompt, MAX_GIRI_AGENTE, mostra);
+        } else {
+            ToolLlm llm = agente.modelloStrumenti().get();
+            nomeModello = llm.describe();
+            io.println("Interrogo " + nomeModello + "; un modello locale può impiegare decine di secondi.");
+            runner = modalita == 1
+                    ? new Agent(llm, strumenti, prompt, MAX_GIRI_AGENTE, mostra)
+                    : new ReactAgent(llm, strumenti, prompt, MAX_GIRI_AGENTE, mostra);
+        }
+        ChatSession sessione = new ChatSession(runner, new TokenWindowMemory(TOKEN_MEMORIA_AGENTE));
+        TraceLog registro = new TraceLog(agente.cartellaLog());
+        String etichetta = switch (modalita) {
+            case 1 -> "tool calling";
+            case 2 -> "react";
+            default -> "azioni json";
+        };
+
+        io.println("Scrivi una domanda sui dati (invio vuoto per tornare al menu).");
+        while (true) {
+            String domanda = io.readOptional("Domanda> ");
+            if (domanda.isEmpty()) {
+                return;
+            }
+            try {
+                AgentResult esito = sessione.ask(domanda);
+                io.println(esito.answer());
+                io.println(String.format(Locale.ITALY, "[%s: %d chiamate al modello, %d strumenti, %,d token in ingresso e %,d in uscita%s]",
+                        etichetta, esito.modelCalls(), esito.toolCalls(), esito.inputTokens(), esito.outputTokens(),
+                        esito.complete() ? "" : "; risposta INCOMPLETA"));
+                registro.append(etichetta, nomeModello, domanda, esito);
+            } catch (ToolsNotSupportedException e) {
+                io.println(e.getMessage());
+                return;                                  // riprovare con lo stesso modello darebbe lo stesso errore
+            } catch (LlmException e) {
+                io.println("Modello linguistico non disponibile: " + e.getMessage());
+            }
+        }
+    }
+
+    private static String valoreUtente() {
+        String v = System.getenv("AGENT_USER");
+        return v == null || v.isBlank() ? System.getProperty("user.name", "utente") : v.strip();
     }
 
     private LlmClient apriModello() {

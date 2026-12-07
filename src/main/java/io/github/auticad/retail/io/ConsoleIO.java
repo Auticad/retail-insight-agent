@@ -23,6 +23,11 @@ public class ConsoleIO {
         this.out = Objects.requireNonNull(out);
     }
 
+    /** Riga anche vuota (una riga vuota è una risposta valida: «ho finito»), senza spazi iniziali e finali. */
+    public String readOptional(String prompt) {
+        return readLine(prompt);
+    }
+
     /** Riga non vuota, senza spazi iniziali e finali. */
     public String readNonBlank(String prompt) {
         while (true) {

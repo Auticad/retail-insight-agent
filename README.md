@@ -45,6 +45,7 @@ tra CSV e database, la voce 15 esegue le analisi come query SQL (richiede lo sch
 Il programma legge `DB_URL`, `DB_USER` e `DB_PASSWORD` dalle **variabili d'ambiente**, non dal file `.env`
 (quel file lo legge soltanto Docker Compose). Se non sono definite usa gli stessi valori di `.env.example`,
 che sono quelli del container: in locale non serve impostare nulla.
+Attenzione: se sul PC esiste una variabile utente `DB_PASSWORD` di un altro progetto, il programma la usa al posto del valore predefinito e l'accesso fallisce. La password di questo progetto si carica solo nella finestra con `.\carica-env.ps1` (legge il file `.env`, escluso da Git), mai come variabile utente di Windows.
 
 ## Avvio del database
 
@@ -62,7 +63,7 @@ per ripartire da zero usa `docker compose down -v`.
 | Sintomo | Causa probabile | Rimedio |
 |---|---|---|
 | errore di password in una lingua diversa dall'inglese | sulla porta 5432 risponde un PostgreSQL installato nel sistema, non il container | fermare quel servizio e riavviare il container |
-| `password authentication failed` | `DB_PASSWORD` non coincide con quella usata alla creazione del volume | definire la variabile d'ambiente con il valore corretto |
+| `password authentication failed` | `DB_PASSWORD` non coincide con quella usata alla creazione del volume | eseguire `.\carica-env.ps1` nella finestra; il valore del `.env` deve coincidere con la password del database |
 | `socket ... No such file or directory` subito dopo un riavvio | il server non è ancora pronto | attendere che il container sia `healthy` |
 | fatturati raddoppiati, percentuali invariate | voce 14 usata aggiungendo i dati | rilanciare la voce 14 e scegliere di sostituire |
 
@@ -117,6 +118,38 @@ La scelta del modello è documentata in [`docs/model-choice.md`](docs/model-choi
 mvn -q compile exec:java "-Dexec.mainClass=io.github.auticad.retail.tools.ModelEvaluation" "-Dexec.args=gemma3:1b llama3.2:1b llama3.2:latest"
 ```
 
+## Agente (voce 19)
+
+La voce 19 apre una conversazione con un agente che risponde alle domande sui dati chiamando strumenti
+(`list_stores`, `monthly_revenue`, `month_over_month`, `top_products_by_margin`, `margin_by_category`):
+non scrive SQL, sceglie uno strumento e ne legge il risultato. Architettura e decisioni: [`docs/architecture.md`](docs/architecture.md).
+
+```powershell
+# una sola volta, con il database acceso (container retail-db): V3 crea l'utente di sola lettura, V4 la tabella della memoria
+Get-Content db\migrations\V3__agent_readonly.sql | docker exec -i retail-db psql -U retail -d retail -v ON_ERROR_STOP=1
+Get-Content db\migrations\V4__agent_memory.sql   | docker exec -i retail-db psql -U retail -d retail -v ON_ERROR_STOP=1
+mvn -q compile exec:java
+```
+
+| Modalità | Come funziona | Modelli adatti |
+|---|---|---|
+| 1 tool calling nativo | il modello restituisce le chiamate come JSON strutturato | solo modelli con supporto agli strumenti (es. `llama3.2`) |
+| 2 ReAct testuale | il modello scrive `Thought / Action / Action Input`, il programma risponde con `Observation` | qualsiasi modello |
+| 3 azioni JSON | il modello risponde con `{"action": ..., "input": ...}` | qualsiasi modello che sappia scrivere JSON |
+
+`gemma3` (qualunque taglia) **non** supporta il tool calling su Ollama: la modalità 1 lo segnala con un messaggio chiaro
+e il menu continua; le modalità 2 e 3 funzionano con `gemma3:1b` e servono a provare la logica dell'agente.
+Un modello così piccolo sbaglia spesso formato e numeri: la correttezza delle risposte dipende dal modello, la correttezza
+del ciclo (errori rimandati al modello, limite di giri, risultati troncati) è verificata dai test.
+
+- Gli strumenti leggono con l'utente `agent_ro` (solo la vista `v_sales_enriched`, nessuna scrittura); cambia utente con
+  `AGENT_DB_USER` e `AGENT_DB_PASSWORD`.
+- La memoria a lungo termine (preferenze per utente, con scadenza e cancellazione) è opzionale e usa la connessione normale;
+  l'utente è `AGENT_USER` oppure il nome dell'utente di Windows.
+- Ogni richiesta è registrata in `logs/agent-aaaa-mm-gg.log` (cartella ignorata da Git): strumenti, argomenti, risultati abbreviati, token.
+
+Il confronto tra le modalità su dieci domande si lancia con `mvn -q compile exec:java "-Dexec.mainClass=io.github.auticad.retail.tools.AgentComparison" "-Dexec.args=react json"`; il controllo del supporto agli strumenti con `...tools.ToolSupportCheck`. Il risultato è in `output/agent-comparison.md`.
+
 ## Test
 
 ```bash
@@ -133,15 +166,17 @@ da un oggetto finto e il client HTTP è provato contro un server locale.
 ```text
 .github/workflows/ci.yml   build e test a ogni push
 db/init/                   schema iniziale (v1), anagrafiche, caricamento vendite
-db/migrations/             V2__categories.sql: schema v2
+db/migrations/             V2 schema v2; V3 utente agent_ro di sola lettura; V4 memoria dell'agente
 db/queries/                query analitiche, una per file
 db/reference/              schema completo della catena (esercizio, non usato dal programma)
 data/sales.csv             vendite sintetiche set–nov 2026 (5.019 righe)
 data/reviews.csv           50 recensioni inventate
 docs/er-diagram.md         modello E-R e decisioni di modellazione
 docs/model-choice.md       criteri, pesi e misure per la scelta del modello
+docs/architecture.md       architettura dell'agente: componenti, flusso di una richiesta, decisioni
 docs/company/              procedure aziendali usate dal RAG (guida F)
 src/main/java/io/github/auticad/retail/
+├── agent/                  agente: strumenti, tool calling, azioni JSON, ReAct, memoria, traccia
 ├── ai/                     client del modello, prompt, commento KPI, recensioni, report, valutazione
 ├── weather/                client Open-Meteo, DailyWeather, City, StoreLocations
 ├── db/                     Db (connessioni), JdbcSalesWriter (import transazionale)

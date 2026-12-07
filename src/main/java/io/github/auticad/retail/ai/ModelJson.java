@@ -8,7 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 /**
  * Lettura del JSON scritto da un modello: è un input esterno come un altro, quindi nulla è dato per scontato.
  */
-final class ModelJson {
+public final class ModelJson {
 
     private static final ObjectMapper MAPPER = new ObjectMapper()
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);     // "{...} e poi prosa" non è JSON valido
@@ -20,7 +20,7 @@ final class ModelJson {
      * @return l'oggetto JSON contenuto nel testo, tolto l'eventuale blocco markdown che alcuni modelli aggiungono
      * @throws IllegalArgumentException se il testo non è un oggetto JSON
      */
-    static JsonNode object(String text) {
+    public static JsonNode object(String text) {
         String clean = text.strip();
         if (clean.startsWith("```")) {
             clean = clean.replaceAll("^```(?:json)?\\s*", "").replaceAll("\\s*```$", "");
@@ -37,7 +37,7 @@ final class ModelJson {
     }
 
     /** Il valore testuale di un campo, o stringa vuota se manca o non è un testo. */
-    static String text(JsonNode node, String field) {
+    public static String text(JsonNode node, String field) {
         JsonNode value = node.path(field);
         return value.isTextual() ? value.asText().strip() : "";
     }

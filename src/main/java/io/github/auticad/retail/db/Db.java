@@ -53,6 +53,11 @@ public final class Db {
         return value == null || value.isBlank() ? fallback : value;
     }
 
+    /** Lo stesso database con un altro utente: l'agente legge con un utente di sola lettura, il resto con il proprietario. */
+    public Db withCredentials(String otherUser, String otherPassword) {
+        return new Db(url, otherUser, otherPassword);
+    }
+
     public Connection connect() throws SQLException {
         Properties props = new Properties();
         props.setProperty("user", user);

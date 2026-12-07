@@ -1,0 +1,12 @@
+# domanda;risposte accettate (alternative separate da |). Valori calcolati con SQL su data/sales.csv (5.019 vendite, set-nov 2026).
+# Il controllo cerca il testo atteso nella risposta senza punti e virgole: «46.767,23» e «46767» coincidono.
+Quanto ha perso Monza a novembre rispetto a ottobre?;1056
+Qual è il negozio con il fatturato più alto a novembre?;monza
+Qual è il negozio con il fatturato più basso a novembre?;arcore
+Quanto ha fatturato Desio a novembre?;46767
+Qual è la categoria con il margine percentuale più alto a novembre?;accessori
+Qual è la categoria con più ricavi a novembre?;capispalla
+Quale prodotto ha il margine più alto a novembre?;giacca imbottita
+Quanto ha fatturato Lissone a ottobre?;59187
+In che posizione è Seregno nella classifica di novembre?;seconda|secondo|2°|posto 2
+Quanti negozi ha la catena?;cinque|5 negozi
